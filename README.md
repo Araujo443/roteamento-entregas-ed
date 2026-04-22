@@ -166,3 +166,337 @@ roteamento-entregas-ed/
 - **Mapa real**: integrado via Leaflet.js com tiles do CartoDB (dark theme), marcando os pedidos pendentes e as localizações ativas dos entregadores
 
 ---
+"""
+API Flask para o Sistema de Roteamento de Entregas
+"""
+
+from flask import Flask, jsonify, request
+from flask_cors import CORS
+from sistema import SistemaEntregas
+
+app = Flask(__name__)
+CORS(app)
+
+sistema = SistemaEntregas()
+
+# ─── Seed de dados iniciais ───────────────────────────────────────────────────
+
+def seed():
+    sistema.inserir_pedido("Av. do CPA, 1200 - Cuiabá", -15.5553, -56.0677, "normal")
+    sistema.inserir_pedido("R. do Porto, 340 - Várzea Grande", -15.6476, -56.1320, "alta")
+    sistema.inserir_pedido("Av. Tenente Coronel Duarte, 850 - Cuiabá", -15.5960, -56.0969, "normal")
+    sistema.inserir_pedido("Rua Filinto Müller, 223 - Cuiabá", -15.5978, -56.1008, "alta")
+
+seed()
+
+# ─── Rotas ────────────────────────────────────────────────────────────────────
+
+@app.route("/estado", methods=["GET"])
+def estado():
+    return jsonify(sistema.estado())
+
+
+@app.route("/pedidos", methods=["POST"])
+def inserir_pedido():
+    data = request.json
+    pedido = sistema.inserir_pedido(
+        endereco=data["endereco"],
+        latitude=float(data.get("latitude", -15.601)),
+        longitude=float(data.get("longitude", -56.097)),
+        prioridade=data.get("prioridade", "normal"),
+    )
+    return jsonify({"sucesso": True, "pedido": pedido.to_dict()}), 201
+
+
+@app.route("/atribuir", methods=["POST"])
+def atribuir():
+    resultado = sistema.atribuir_pedido()
+    if resultado is None:
+        return jsonify({"sucesso": False, "mensagem": "Nenhum entregador disponível ou fila vazia"}), 400
+    entregador, pedido = resultado
+    return jsonify({
+        "sucesso": True,
+        "entregador": entregador.to_dict(),
+        "pedido": pedido.to_dict(),
+    })
+
+
+@app.route("/finalizar/<int:entregador_id>", methods=["POST"])
+def finalizar(entregador_id):
+    entrega = sistema.finalizar_entrega(entregador_id)
+    if entrega is None:
+        return jsonify({"sucesso": False, "mensagem": "Entregador não encontrado ou não está em entrega"}), 400
+    return jsonify({"sucesso": True, "entrega": entrega.to_dict()})
+
+
+@app.route("/historico", methods=["GET"])
+def historico():
+    return jsonify([e.to_dict() for e in sistema.consultar_historico()])
+
+
+if __name__ == "__main__":
+    app.run(debug=True, port=5000)
+
+
+"""
+Sistema de Roteamento de Entregas - Cuiabá e Várzea Grande (MT)
+Estruturas de Dados: Fila (FIFO) e Pilha (LIFO)
+"""
+
+import uuid
+from datetime import datetime
+from dataclasses import dataclass, field
+from typing import Optional
+from enum import Enum
+
+
+# ─── Enums e Tipos ────────────────────────────────────────────────────────────
+
+class Prioridade(Enum):
+    NORMAL = "normal"
+    ALTA = "alta"
+
+
+class StatusEntregador(Enum):
+    DISPONIVEL = "disponível"
+    EM_ENTREGA = "em entrega"
+
+
+# ─── Estruturas de Dados ──────────────────────────────────────────────────────
+
+class Fila:
+    """
+    Fila FIFO para gerenciar pedidos pendentes.
+    Pedidos de alta prioridade são inseridos à frente dos pedidos normais.
+    """
+
+    def __init__(self):
+        self._dados = []
+
+    def enfileirar(self, pedido):
+        """Insere pedido na fila respeitando prioridade."""
+        if pedido.prioridade == Prioridade.ALTA:
+            # Encontra a posição após o último pedido de alta prioridade
+            pos = 0
+            for i, p in enumerate(self._dados):
+                if p.prioridade == Prioridade.ALTA:
+                    pos = i + 1
+            self._dados.insert(pos, pedido)
+        else:
+            self._dados.append(pedido)
+
+    def desenfileirar(self):
+        """Remove e retorna o primeiro pedido da fila."""
+        if self.esta_vazia():
+            return None
+        return self._dados.pop(0)
+
+    def esta_vazia(self):
+        return len(self._dados) == 0
+
+    def tamanho(self):
+        return len(self._dados)
+
+    def listar(self):
+        return list(self._dados)
+
+    def __repr__(self):
+        return f"Fila({len(self._dados)} pedidos)"
+
+
+class Pilha:
+    """
+    Pilha LIFO para histórico de entregas realizadas.
+    A entrega mais recente fica no topo.
+    """
+
+    def __init__(self):
+        self._dados = []
+
+    def empilhar(self, entrega):
+        """Adiciona entrega ao topo da pilha."""
+        self._dados.append(entrega)
+
+    def desempilhar(self):
+        """Remove e retorna a entrega do topo."""
+        if self.esta_vazia():
+            return None
+        return self._dados.pop()
+
+    def topo(self):
+        """Retorna o elemento do topo sem remover."""
+        if self.esta_vazia():
+            return None
+        return self._dados[-1]
+
+    def esta_vazia(self):
+        return len(self._dados) == 0
+
+    def tamanho(self):
+        return len(self._dados)
+
+    def listar(self):
+        """Retorna lista com mais recente primeiro."""
+        return list(reversed(self._dados))
+
+    def __repr__(self):
+        return f"Pilha({len(self._dados)} entregas)"
+
+
+# ─── Modelos de Dados ─────────────────────────────────────────────────────────
+
+@dataclass
+class Pedido:
+    endereco: str
+    latitude: float
+    longitude: float
+    prioridade: Prioridade = Prioridade.NORMAL
+    id: str = field(default_factory=lambda: str(uuid.uuid4())[:8].upper())
+    horario_solicitacao: str = field(default_factory=lambda: datetime.now().strftime("%H:%M:%S"))
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "endereco": self.endereco,
+            "latitude": self.latitude,
+            "longitude": self.longitude,
+            "prioridade": self.prioridade.value,
+            "horario_solicitacao": self.horario_solicitacao,
+        }
+
+
+@dataclass
+class Entrega:
+    pedido: Pedido
+    entregador_id: int
+    entregador_nome: str
+    horario_inicio: str = field(default_factory=lambda: datetime.now().strftime("%H:%M:%S"))
+    horario_conclusao: Optional[str] = None
+
+    def finalizar(self):
+        self.horario_conclusao = datetime.now().strftime("%H:%M:%S")
+
+    def to_dict(self):
+        return {
+            "pedido": self.pedido.to_dict(),
+            "entregador_id": self.entregador_id,
+            "entregador_nome": self.entregador_nome,
+            "horario_inicio": self.horario_inicio,
+            "horario_conclusao": self.horario_conclusao,
+        }
+
+
+@dataclass
+class Entregador:
+    id: int
+    nome: str
+    status: StatusEntregador = StatusEntregador.DISPONIVEL
+    entrega_atual: Optional[Entrega] = None
+
+    def atribuir_entrega(self, entrega: Entrega):
+        self.status = StatusEntregador.EM_ENTREGA
+        self.entrega_atual = entrega
+
+    def liberar(self):
+        self.status = StatusEntregador.DISPONIVEL
+        self.entrega_atual = None
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "nome": self.nome,
+            "status": self.status.value,
+            "entrega_atual": self.entrega_atual.to_dict() if self.entrega_atual else None,
+        }
+
+
+# ─── Sistema Principal ────────────────────────────────────────────────────────
+
+class SistemaEntregas:
+    """
+    Sistema principal de gerenciamento de entregas.
+    Utiliza Fila para pedidos pendentes e Pilha para histórico.
+    """
+
+    def __init__(self):
+        self.fila_pedidos = Fila()
+        self.historico = Pilha()
+        self.entregadores = [
+            Entregador(1, "Carlos Silva"),
+            Entregador(2, "Ana Oliveira"),
+            Entregador(3, "Bruno Costa"),
+        ]
+
+    # ── Pedidos ───────────────────────────────────────────────────────────────
+
+    def inserir_pedido(self, endereco: str, latitude: float, longitude: float,
+                       prioridade: str = "normal") -> Pedido:
+        """Cria e enfileira um novo pedido."""
+        p = Prioridade.ALTA if prioridade.lower() == "alta" else Prioridade.NORMAL
+        pedido = Pedido(endereco=endereco, latitude=latitude, longitude=longitude, prioridade=p)
+        self.fila_pedidos.enfileirar(pedido)
+        return pedido
+
+    def listar_pedidos_pendentes(self):
+        """Retorna lista de pedidos na fila."""
+        return self.fila_pedidos.listar()
+
+    # ── Entregadores ──────────────────────────────────────────────────────────
+
+    def entregadores_disponiveis(self):
+        return [e for e in self.entregadores if e.status == StatusEntregador.DISPONIVEL]
+
+    def atribuir_pedido(self) -> Optional[tuple]:
+        """
+        Atribui o próximo pedido da fila ao primeiro entregador disponível.
+        Retorna (entregador, pedido) ou None se não houver disponibilidade.
+        """
+        disponiveis = self.entregadores_disponiveis()
+        if not disponiveis or self.fila_pedidos.esta_vazia():
+            return None
+
+        entregador = disponiveis[0]
+        pedido = self.fila_pedidos.desenfileirar()
+        entrega = Entrega(
+            pedido=pedido,
+            entregador_id=entregador.id,
+            entregador_nome=entregador.nome,
+        )
+        entregador.atribuir_entrega(entrega)
+        return entregador, pedido
+
+    # ── Histórico ─────────────────────────────────────────────────────────────
+
+    def finalizar_entrega(self, entregador_id: int) -> Optional[Entrega]:
+        """
+        Finaliza entrega do entregador, libera-o e registra no histórico (pilha).
+        """
+        entregador = next((e for e in self.entregadores if e.id == entregador_id), None)
+        if not entregador or entregador.status != StatusEntregador.EM_ENTREGA:
+            return None
+
+        entrega = entregador.entrega_atual
+        entrega.finalizar()
+        self.historico.empilhar(entrega)
+        entregador.liberar()
+        return entrega
+
+    def consultar_historico(self):
+        """Retorna histórico completo (mais recente primeiro)."""
+        return self.historico.listar()
+
+    # ── Estado do Sistema ─────────────────────────────────────────────────────
+
+    def estado(self):
+        return {
+            "pedidos_pendentes": [p.to_dict() for p in self.listar_pedidos_pendentes()],
+            "entregadores": [e.to_dict() for e in self.entregadores],
+            "historico": [e.to_dict() for e in self.consultar_historico()],
+            "stats": {
+                "total_pendentes": self.fila_pedidos.tamanho(),
+                "total_realizadas": self.historico.tamanho(),
+                "entregadores_disponiveis": len(self.entregadores_disponiveis()),
+            }
+        }
+
+
